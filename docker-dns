@@ -1,0 +1,73 @@
+#!/bin/bash
+
+WORKDIR="/run/docker-dns"
+DNSMASQ_ADDR="127.0.0.1"
+DNSMASQ_PORT=1053
+DEBOUNCE_DELAY=1
+
+generate_hosts() {
+    echo "Regenerating docker hosts."
+    docker inspect $(docker ps -q) 2>/dev/null | jq -r '
+        .[] 
+        | .NetworkSettings.Networks 
+        | to_entries[] as $net 
+        | $net.value.DNSNames 
+        | select(.) 
+        | .[] 
+        | {name: ., net: $net.key, ip: $net.value.IPAddress} 
+        | select(.ip and .ip != "") 
+        | "\(.ip)\t\(.name).\(.net).docker"' > "$WORKDIR/hosts"
+}
+
+start_dnsmasq() {
+    dnsmasq \
+        --listen-address="$DNSMASQ_ADDR" \
+        --port="$DNSMASQ_PORT" \
+        --no-resolv \
+        --no-hosts \
+        --clear-on-reload \
+        --keep-in-foreground \
+        --pid-file="$WORKDIR/dnsmasq.pid" \
+        --addn-hosts="$WORKDIR/hosts" \
+        --conf-file="/dev/null" &
+    DNSMASQ_PID=$!
+}
+
+cleanup() {
+    kill "$DNSMASQ_PID" 2> /dev/null
+    exit 0
+}
+
+run() {
+    mkdir -p "$WORKDIR"
+    generate_hosts
+    start_dnsmasq
+
+    trap cleanup INT TERM EXIT
+
+    while :; do
+        DEBOUNCING=0
+        while {
+            if [ "$DEBOUNCING" -eq 1 ]; then
+                read -r -t "$DEBOUNCE_DELAY" event || true
+            else
+                read -r event
+            fi
+        }; do
+            if [ -z "$event" ]; then
+                DEBOUNCING=0
+                generate_hosts
+                kill -HUP "$DNSMASQ_PID"
+            else
+                DEBOUNCING=1
+            fi
+        done < <(docker events --filter 'type=container' --filter 'event=start' --filter 'event=die' --filter 'event=stop')
+
+        echo "\"docker events\" died. Restarting."
+
+        generate_hosts
+        kill -HUP "$DNSMASQ_PID"
+    done
+}
+
+run
